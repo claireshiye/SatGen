@@ -41,7 +41,10 @@ One CSV row = one (host, dwarf) pair at snapshot `snapnum` (redshift `z`).
 
     SATELLITE (structure at the dwarf's peak-mass snapshot dw_max_snapnum)
     max_Mtot_dw_Msun                         -> mv0  (virial mass at infall)
-    max_Rhm_tot_dw_kpc                       -> c0   (Dekel c with M(<Rhm)=mv0/2)
+    max_Rhm_tot_dw_kpc                       -> c0   (Dekel c with M(<Rhm)=mv0/2, rvir=R200c)
+                                                or, with --c-sat DM14-rhm / fixed-rhm,
+                                                rvir (Delta0) with M(<Rhm)=mv0/2 at
+                                                c0 = DM14 / --c-fixed
     --alpha-sat (default cfg.eps)            -> aDekel0
     max_Mgas_dw_Msun / max_Mtot_dw_Msun      -> fg0
     max_M_dw_Msun                            -> ms0
@@ -131,7 +134,7 @@ import sys
 import time
 
 SNAP_Z_DEFAULT = os.path.expanduser(
-    '~/Documents/Research/Off-nuclearTDE/redshift_snapnum.txt')
+    '~/Dropbox/Research/offnuclear_rates/redshift_snapnum.txt')
 
 
 def load_snap_z(path):
@@ -568,13 +571,44 @@ def dekel_c_from_DM14(mv, alpha, z):
     return c2 * (2. - alpha)**2 / 2.25          # rs = 2.25 r_-2 / (2-alpha)^2
 
 
+def dekel_Delta_from_c_rhm(mv, c, rhm, alpha, z):
+    """
+    Overdensity Delta (wrt rho_crit(z)) of the Dekel halo of mass mv and
+    concentration c = rvir/rs whose half-mass radius is rhm, i.e. fix c and
+    solve for rvir instead of assuming rvir = R_200c.  Closed form: with
+    chi(x) = sqrt(x)/(1+sqrt(x)), M(<r)/mv = [chi(r/rs)/chi(c)]^(2(3-alpha)),
+    so M(<rhm) = mv/2 gives chi(rhm/rs) = chi(c) 2^(-1/(2(3-alpha))).
+    Unique for any c > 0, alpha < 3.  Returns (Delta, rvir), or None if rhm
+    or mv is unusable.
+    """
+    if not (_ok(rhm) and _ok(mv) and _ok(c)):
+        return None
+    sc = np.sqrt(c)
+    q = sc / (1. + sc) * 2.**(-0.5 / (3. - alpha))
+    xh = (q / (1. - q))**2                       # rhm / rs
+    rvir = c * rhm / xh
+    rhoc = co.rhoc(z, h=cfg.h, Om=cfg.Om, OL=cfg.OL)
+    return 3. * mv / (cfg.FourPi * rvir**3 * rhoc), rvir
+
+
+C_SAT_CHOICES = ['rhm', 'DM14', 'DM14-rhm', 'fixed-rhm']
+
+
 def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='current',
-                    fg_min=1e-4):
+                    fg_min=1e-4, c_fixed=None):
     """
     Satellite profiles from one CSV row.
 
     The structure (mv0, Rhm) is measured at dw_max_snapnum, so c0 is solved
-    at that redshift; the resulting physical profile (lmax0, vmax0) is then
+    at that redshift.  c_from:
+        rhm        rvir = R_200c, solve c so that M(<Rhm) = mv0/2 (DM14 if no root)
+        DM14       rvir = R_200c, c from Dutton & Maccio 14
+        DM14-rhm   c from DM14 (c_-2 -> Dekel c), solve rvir (i.e. Delta) so
+                   that M(<Rhm) = mv0/2
+        fixed-rhm  c = c_fixed (Dekel c = rvir/rs) for every satellite, solve
+                   rvir as for DM14-rhm
+    The *-rhm modes fall back to rvir = R_200c if Rhm is unusable.
+    Then the resulting physical profile (lmax0, vmax0) is then
     re-expressed at the row's z through ev.Dekel, exactly as the evolution
     loop does, so that Delta/rh bookkeeping is consistent with the host.
 
@@ -586,13 +620,31 @@ def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='curren
     z_max = _z_of(snap_z, row['dw_max_snapnum'], z)
     notes = []
     mv0 = float(row['max_Mtot_dw_Msun'])
-    c0 = dekel_c_from_rhm(mv0, row['max_Rhm_tot_dw_kpc'], alpha0, z_max) if c_from == 'rhm' else None
-    if c0 is None:
-        c0 = dekel_c_from_DM14(mv0, alpha0, z_max)
-        notes.append('c0:DM14')
+    Delta0 = 200.
+    if c_from in ('DM14-rhm', 'fixed-rhm'):
+        if c_from == 'fixed-rhm':
+            if c_fixed is None:
+                raise ValueError('--c-sat fixed-rhm needs --c-fixed')
+            c0 = float(c_fixed)
+            notes.append('c0:fixed')
+        else:
+            c0 = dekel_c_from_DM14(mv0, alpha0, z_max)
+            notes.append('c0:DM14')
+        sol = dekel_Delta_from_c_rhm(mv0, c0, row['max_Rhm_tot_dw_kpc'], alpha0, z_max)
+        if sol is None:
+            notes.append('rvir:200c')
+        else:
+            Delta0 = sol[0]
+            notes.append('rvir:rhm')
     else:
-        notes.append('c0:rhm')
-    s = Dekel(mv0, c0, alpha0, z=z_max)          # physical profile at infall
+        c0 = dekel_c_from_rhm(mv0, row['max_Rhm_tot_dw_kpc'], alpha0, z_max) if c_from == 'rhm' else None
+        if c0 is None:
+            c0 = dekel_c_from_DM14(mv0, alpha0, z_max)
+            notes.append('c0:DM14')
+        else:
+            notes.append('c0:rhm')
+    s = Dekel(mv0, c0, alpha0, Delta=Delta0, z=z_max)   # physical profile at infall
+    rvir0 = s.rh
 
     fg0 = float(row['max_Mgas_dw_Msun']) / mv0
     ms0 = float(row['max_M_dw_Msun'])
@@ -628,7 +680,7 @@ def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='curren
                 alpha0=alpha0, fg0=fg0, ms0=ms0,
                 leff0=leff0, lmax0=lmax0, vmax0=vmax0, mmax0=mmax0,
                 lefflmax0=leff0 / lmax0, m_start=m_start, mg_start=mg_start,
-                z_max=z_max, rh0=s.rh, notes=notes)
+                z_max=z_max, rh0=s.rh, Delta0=Delta0, rvir0=rvir0, notes=notes)
 
 
 # ======================================================================
@@ -824,7 +876,7 @@ def run_row(idx, row, args, rng_state, snap_z=None):
                                                   profiles_dir=args.profiles_dir)
         labels = hinfo['labels']
         sat = build_satellite(row, snap_z, alpha0=args.alpha_sat, c_from=args.c_sat,
-                              msat=args.msat)
+                              msat=args.msat, c_fixed=args.c_fixed)
         if args.inc == 'random':                       # isotropic orbital poles
             inc = np.degrees(np.arccos(rng.uniform(-1., 1.)))
         else:
@@ -842,7 +894,7 @@ def run_row(idx, row, args, rng_state, snap_z=None):
             host_rh_kpc=float(potential[0].rh), host_rh_mismatch=hinfo['rh_mismatch'],
             hot_gas=hinfo['hot_gas'], cold_gas=hinfo['cold_gas'],
             Vcirc_host_r0=float(Vcirc(potential, r0)), tdyn_host_r0=float(tdyn(potential, r0)),
-            z_sat=sat['z_max'], rh_sat0=sat['rh0'],
+            z_sat=sat['z_max'], rh_sat0=sat['rh0'], rvir0=sat['rvir0'], Delta0=sat['Delta0'],
             mv0=sat['mv0'], c0=sat['c0'], c0_DM14=sat['c0_DM14'], alpha0=sat['alpha0'], fg0=sat['fg0'],
             ms0=sat['ms0'], leff0=sat['leff0'], lmax0=sat['lmax0'],
             vmax0_kms=sat['vmax0'] / cfg.kms2kpcGyr,
@@ -922,8 +974,12 @@ def main(argv=None):
     g = p.add_argument_group('model choices')
     g.add_argument('--msat', choices=['current', 'peak'], default='current',
                    help='start from M_dw_tot at snapnum (pre-stripped along the P10 track) or from the peak mass')
-    g.add_argument('--c-sat', choices=['rhm', 'DM14'], default='rhm',
-                   help='satellite concentration from max_Rhm_tot_dw_kpc or from Dutton&Maccio14')
+    g.add_argument('--c-sat', choices=C_SAT_CHOICES, default='rhm',
+                   help='rhm: rvir=R200c, c from max_Rhm_tot_dw_kpc (DM14 fallback); DM14: rvir=R200c, '
+                        'c from Dutton&Maccio14; DM14-rhm: c from DM14, rvir solved so that '
+                        'M(<max_Rhm_tot_dw_kpc)=mv0/2; fixed-rhm: c=--c-fixed, rvir solved likewise')
+    g.add_argument('--c-fixed', type=float,
+                   help='Dekel concentration rvir/rs (NOT c_-2) for --c-sat fixed-rhm')
     g.add_argument('--alpha-sat', type=float, default=cfg.eps, help='satellite Dekel inner slope (test_evolve: cfg.eps)')
     g.add_argument('--cold-gas', choices=COLD_GAS_CHOICES, default='tabulated',
                    help='host ISM for ram pressure: measured (R,|z|) grid (default; no ISM where the '
@@ -948,11 +1004,20 @@ def main(argv=None):
     g.add_argument('--tmax', type=float, help='[Gyr]; default: lookback time from z to z=0')
     g.add_argument('--nstep', type=int, default=200)
     g.add_argument('--rres', type=float, help='merger radius [kpc]; default cfg.Rres (%g)' % cfg.Rres)
+    g.add_argument('--mres', type=float,
+                   help='mass floor [Msun]: a satellite stripped to it counts as disrupted; '
+                        'default cfg.Mres (%g)' % cfg.Mres)
     g.add_argument('--snap-z', default=SNAP_Z_DEFAULT,
                    help='two-column "SnapNum Redshift" table (default: %(default)s)')
     g.add_argument('--nproc', type=int, default=1)
     args = p.parse_args(argv)
+    if args.mres is not None:
+        # read at call time by evolve.msub / evolve.mgas and evolve_pair; set
+        # before the worker pool forks so every worker inherits it
+        cfg.Mres = args.mres
 
+    if args.c_sat == 'fixed-rhm' and args.c_fixed is None:
+        p.error('--c-sat fixed-rhm needs --c-fixed')
     df = pd.read_csv(args.csv)
     rows = select_rows(df, args)
     print('>>> %d of %d rows selected' % (len(rows), len(df)))
