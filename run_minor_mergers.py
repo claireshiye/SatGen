@@ -108,6 +108,12 @@ Usage (from the SatGen directory):
         --save-tracks tracks/ -v
 
     python run_minor_mergers.py FILE.csv --dry-run --limit 5     # inputs only, no evolution
+
+    # resolved satellites only: max_Rhm_tot_dw_kpc >= 2 x TNG100 softening at dw_max_snapnum
+    python run_minor_mergers.py FILE.csv --min-rhm-soft --c-sat DM14-rhm ...
+
+    # dark-matter-dominated dwarfs only: DM fraction at peak mass >= 0.5
+    python run_minor_mergers.py FILE.csv --min-fdm --c-sat DM14-rhm ...
 """
 
 # ---user modules (SatGen)
@@ -147,6 +153,42 @@ def load_snap_z(path):
 
 def _z_of(snap_z, snap, fallback):
     return float(snap_z[int(snap)]) if snap_z is not None else float(fallback)
+
+
+TNG_H = 0.6774              # TNG (Planck15) h, for converting the softening
+TNG100_SOFT_CKPCH = 1.0     # TNG100-1 DM/star softening [comoving kpc/h] down to z = 1
+
+
+def tng_softening_kpc(z, soft_ckpch=TNG100_SOFT_CKPCH):
+    """
+    Physical Plummer-equivalent DM/star softening of TNG at redshift z [kpc]:
+    soft_ckpch comoving kpc/h for z > 1, then frozen at its z = 1 physical
+    value (soft_ckpch/2 kpc/h).  TNG100-1: 1.48/(1+z) kpc at z > 1, 0.74 kpc
+    below.
+    """
+    return soft_ckpch / TNG_H * np.minimum(1. / (1. + np.asarray(z, float)), 0.5)
+
+
+def rhm_over_softening(df, snap_z=None, soft_ckpch=TNG100_SOFT_CKPCH):
+    """max_Rhm_tot_dw_kpc / softening at the dwarf's peak-mass snapshot (NaN if Rhm unusable)."""
+    z_max = np.array([_z_of(snap_z, s, z) for s, z in zip(df['dw_max_snapnum'], df['z'])])
+    rhm = pd.to_numeric(df['max_Rhm_tot_dw_kpc'], errors='coerce').values
+    rhm = np.where(rhm > 0, rhm, np.nan)
+    return pd.Series(rhm / tng_softening_kpc(z_max, soft_ckpch), index=df.index)
+
+
+def fdm_peak(df):
+    """
+    Dark-matter fraction of the dwarf at its peak-mass snapshot,
+    (max_Mtot - max_M_star - max_Mgas) / max_Mtot (black holes neglected).
+    About 43% of TNG100_minor_mergers_satgen.csv has fdm < 0.05: mostly gas
+    clumps seen at a single snapshot (peak values = pre-disruption values),
+    consistent with TNG's spurious baryonic subhaloes (SubhaloFlag = 0).
+    NaN when max_Mtot is not positive.
+    """
+    mt = pd.to_numeric(df['max_Mtot_dw_Msun'], errors='coerce')
+    mb = pd.to_numeric(df['max_M_dw_Msun'], errors='coerce') + pd.to_numeric(df['max_Mgas_dw_Msun'], errors='coerce')
+    return ((mt - mb) / mt.where(mt > 0)).rename('fdm_peak')
 
 
 # ======================================================================
@@ -594,7 +636,7 @@ def dekel_Delta_from_c_rhm(mv, c, rhm, alpha, z):
 C_SAT_CHOICES = ['rhm', 'DM14', 'DM14-rhm', 'fixed-rhm']
 
 
-def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='current',
+def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='current', track_slope='s001',
                     fg_min=1e-4, c_fixed=None):
     """
     Satellite profiles from one CSV row.
@@ -654,6 +696,15 @@ def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='curren
         notes.append('leff0:Reff')
     lmax0, vmax0 = s.rmax, s.Vcirc(s.rmax)
     mmax0 = s.M(lmax0)
+    # slope condition for the Penarrubia+10 / Errani+18 tidal tracks: the
+    # initial slope at 0.01 rvir (SatEvo.py, evolve.Dekel2), or the innermost
+    # Dekel alpha (this script before Dec 2026)
+    if track_slope == 's001':
+        slope0 = float(s.s001)
+    elif track_slope == 'alpha':
+        slope0 = alpha0
+    else:
+        raise ValueError(track_slope)
 
     # starting masses
     if msat == 'peak':
@@ -667,7 +718,7 @@ def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='curren
         raise ValueError(msat)
     # (pre-strip along the Penarrubia+10 track if m_start < mv0, and) move the
     # bookkeeping redshift z_max -> z: same physical profile, new (c, Delta)
-    c, Delta = ev.Dekel(m_start, mv0, lmax0, vmax0, alpha0, z=z)
+    c, Delta = ev.Dekel2(m_start, mv0, lmax0, vmax0, alpha0, slope0, z=z)
     s = Dekel(m_start, c, alpha0, Delta=Delta, z=z)
 
     if mg_start / m_start > fg_min:
@@ -677,7 +728,7 @@ def build_satellite(row, snap_z=None, alpha0=cfg.eps, c_from='rhm', msat='curren
         notes.append('no_gas')
 
     return dict(s=s, sg=sg, mv0=mv0, c0=c0, c0_DM14=dekel_c_from_DM14(mv0, alpha0, z_max),
-                alpha0=alpha0, fg0=fg0, ms0=ms0,
+                alpha0=alpha0, slope0=slope0, track_slope=track_slope, fg0=fg0, ms0=ms0,
                 leff0=leff0, lmax0=lmax0, vmax0=vmax0, mmax0=mmax0,
                 lefflmax0=leff0 / lmax0, m_start=m_start, mg_start=mg_start,
                 z_max=z_max, rh0=s.rh, Delta0=Delta0, rvir0=rvir0, notes=notes)
@@ -770,6 +821,7 @@ def evolve_pair(potential, gpotential, sat, xv0, timesteps, z, kappa=1.,
     rres = cfg.Rres if rres is None else rres
     s, sg = sat['s'], sat['sg']
     mv0, lmax0, vmax0, alpha0 = sat['mv0'], sat['lmax0'], sat['vmax0'], sat['alpha0']
+    slope0 = sat['slope0']                            # tidal-track slope condition
     ms0, leff0, mmax0, lefflmax0 = sat['ms0'], sat['leff0'], sat['mmax0'], sat['lefflmax0']
     mgas_fn = ev.mgas if upstream_lram else mgas_robust
     do_gas = sg is not None and len(gpotential) > 0
@@ -806,7 +858,7 @@ def evolve_pair(potential, gpotential, sat, xv0, timesteps, z, kappa=1.,
         # ---evolve subhalo mass and profile
         if m > cfg.Mres:
             m, lt = ev.msub(s, potential, xv, dt, choice='King62', alpha=1.)
-            c, Delta = ev.Dekel(m, mv0, lmax0, vmax0, alpha0, z=z)
+            c, Delta = ev.Dekel2(m, mv0, lmax0, vmax0, alpha0, slope0, z=z)
         else:
             m, lt, c, Delta = cfg.Mres, cfg.Rres, s.ch, s.Deltah
             if np.isnan(t_disrupt):
@@ -827,7 +879,7 @@ def evolve_pair(potential, gpotential, sat, xv0, timesteps, z, kappa=1.,
 
         # ---evolve satellite stellar size and mass
         mmax = s.M(s.rmax)
-        g_leff, g_mstar = ev.g_EPW18(mmax / mmax0, alpha0, lefflmax0)
+        g_leff, g_mstar = ev.g_EPW18(mmax / mmax0, slope0, lefflmax0)
         leff = leff0 * g_leff
         ms = min(ms0 * g_mstar, m)
 
@@ -876,7 +928,7 @@ def run_row(idx, row, args, rng_state, snap_z=None):
                                                   profiles_dir=args.profiles_dir)
         labels = hinfo['labels']
         sat = build_satellite(row, snap_z, alpha0=args.alpha_sat, c_from=args.c_sat,
-                              msat=args.msat, c_fixed=args.c_fixed)
+                              msat=args.msat, c_fixed=args.c_fixed, track_slope=args.track_slope)
         if args.inc == 'random':                       # isotropic orbital poles
             inc = np.degrees(np.arccos(rng.uniform(-1., 1.)))
         else:
@@ -895,7 +947,11 @@ def run_row(idx, row, args, rng_state, snap_z=None):
             hot_gas=hinfo['hot_gas'], cold_gas=hinfo['cold_gas'],
             Vcirc_host_r0=float(Vcirc(potential, r0)), tdyn_host_r0=float(tdyn(potential, r0)),
             z_sat=sat['z_max'], rh_sat0=sat['rh0'], rvir0=sat['rvir0'], Delta0=sat['Delta0'],
-            mv0=sat['mv0'], c0=sat['c0'], c0_DM14=sat['c0_DM14'], alpha0=sat['alpha0'], fg0=sat['fg0'],
+            soft_sat_kpc=float(tng_softening_kpc(sat['z_max'], args.soft_ckpch)),
+            rhm_over_soft=float(row['max_Rhm_tot_dw_kpc']) / float(tng_softening_kpc(sat['z_max'], args.soft_ckpch)),
+            fdm_peak=float(fdm_peak(row.to_frame().T).iloc[0]),
+            mv0=sat['mv0'], c0=sat['c0'], c0_DM14=sat['c0_DM14'], alpha0=sat['alpha0'], slope0=sat['slope0'],
+            track_slope=sat['track_slope'], fg0=sat['fg0'],
             ms0=sat['ms0'], leff0=sat['leff0'], lmax0=sat['lmax0'],
             vmax0_kms=sat['vmax0'] / cfg.kms2kpcGyr,
             m_start=sat['m_start'], mg_start=sat['mg_start'], sat_notes=';'.join(sat['notes']),
@@ -924,8 +980,15 @@ def _worker(payload):
     return run_row(idx, row, args, seed, snap_z)
 
 
-def select_rows(df, args):
+def select_rows(df, args, snap_z=None):
     sel = pd.Series(True, index=df.index)
+    if args.min_rhm_soft is not None:
+        # resolved satellites only: Rhm >= f x softening at dw_max_snapnum
+        # (rows without a usable Rhm are dropped too, since they cannot be checked)
+        sel &= rhm_over_softening(df, snap_z, args.soft_ckpch) >= args.min_rhm_soft
+    if args.min_fdm is not None:
+        # dark-matter-dominated dwarfs only (drops TNG's DM-free baryonic clumps)
+        sel &= fdm_peak(df) >= args.min_fdm
     if args.sample:
         sel &= df['sample'] == args.sample
     if args.quality_ok:
@@ -970,6 +1033,17 @@ def main(argv=None):
     g.add_argument('--ecc-lt-1', action='store_true', help='ECC < 1 only')
     g.add_argument('--main-branch-only', action='store_true')
     g.add_argument('--no-offset', action='store_true', help='snap_offset == 0 only')
+    g.add_argument('--min-rhm-soft', type=float, nargs='?', const=2., metavar='F',
+                   help='only satellites whose max_Rhm_tot_dw_kpc is at least F times the TNG '
+                        'softening at dw_max_snapnum (F = 2 if given without a value); rows '
+                        'without a usable Rhm are dropped')
+    g.add_argument('--soft-ckpch', type=float, default=TNG100_SOFT_CKPCH,
+                   help='DM/star softening for --min-rhm-soft [comoving kpc/h, frozen in physical '
+                        'units below z = 1]; default %(default)s (TNG100-1)')
+    g.add_argument('--min-fdm', type=float, nargs='?', const=0.5, metavar='F',
+                   help='only dwarfs whose dark-matter fraction at the peak-mass snapshot, '
+                        '(max_Mtot - max_M_star - max_Mgas)/max_Mtot, is at least F (F = 0.5 if '
+                        'given without a value); removes the DM-free baryonic clumps')
     # physics knobs
     g = p.add_argument_group('model choices')
     g.add_argument('--msat', choices=['current', 'peak'], default='current',
@@ -981,6 +1055,10 @@ def main(argv=None):
     g.add_argument('--c-fixed', type=float,
                    help='Dekel concentration rvir/rs (NOT c_-2) for --c-sat fixed-rhm')
     g.add_argument('--alpha-sat', type=float, default=cfg.eps, help='satellite Dekel inner slope (test_evolve: cfg.eps)')
+    g.add_argument('--track-slope', choices=['s001', 'alpha'], default='s001',
+                   help='slope fed to the Penarrubia+10 (v_max, l_max) and Errani+18 (stellar) tidal '
+                        'tracks: s001 = initial density slope at 0.01 rvir, as in SatEvo.py / '
+                        'evolve.Dekel2 (default); alpha = the innermost Dekel alpha (old behaviour)')
     g.add_argument('--cold-gas', choices=COLD_GAS_CHOICES, default='tabulated',
                    help='host ISM for ram pressure: measured (R,|z|) grid (default; no ISM where the '
                         'grid is empty), fitted stellar shape x measured M_cold/M_star, stellar shape '
@@ -1019,12 +1097,17 @@ def main(argv=None):
     if args.c_sat == 'fixed-rhm' and args.c_fixed is None:
         p.error('--c-sat fixed-rhm needs --c-fixed')
     df = pd.read_csv(args.csv)
-    rows = select_rows(df, args)
-    print('>>> %d of %d rows selected' % (len(rows), len(df)))
     snap_z = load_snap_z(args.snap_z)
     if snap_z is None:
         print('    WARNING: no snapshot-redshift table (%s); using the row z for '
               'the host and satellite construction' % args.snap_z)
+    rows = select_rows(df, args, snap_z)
+    print('>>> %d of %d rows selected' % (len(rows), len(df)))
+    if args.min_rhm_soft is not None:
+        print('    (--min-rhm-soft %g: max_Rhm_tot_dw_kpc >= %g x softening at dw_max_snapnum)'
+              % (args.min_rhm_soft, args.min_rhm_soft))
+    if args.min_fdm is not None:
+        print('    (--min-fdm %g: DM fraction at dw_max_snapnum >= %g)' % (args.min_fdm, args.min_fdm))
     # one seed per CSV row, derived from (--seed, row index): the drawn
     # inclination and approach sign of a row do not depend on which other
     # rows are selected in the same run
